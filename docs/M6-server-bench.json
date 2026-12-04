@@ -1,0 +1,178 @@
+{
+  "model": "qwen2.5-0.5b-instruct-q4_0.gguf",
+  "threads": 4,
+  "prefix_cache_off": {
+    "prefix_cache": false,
+    "stream_nonstream_parity": true,
+    "avg_warm_ttft_ms": 5462.72,
+    "avg_prefix_cached_tokens": 0.0,
+    "prompt_tokens": 272,
+    "turns": [
+      {
+        "turn": 1,
+        "text": "KvCache is a data warehouse SQL tool that stores data",
+        "ttft_ms": 5388.385,
+        "client_ttft_ms": 5399.474699981511,
+        "tpot_ms": 30.522,
+        "prefix_cached_tokens": 0,
+        "prompt_tokens": 272,
+        "completion_tokens": 12,
+        "client_total_ms": 5738.239700032864
+      },
+      {
+        "turn": 2,
+        "text": "Q4_0 quantization saves by reducing the number of",
+        "ttft_ms": 5498.649,
+        "client_ttft_ms": 5499.840900010895,
+        "tpot_ms": 31.523,
+        "prefix_cached_tokens": 0,
+        "prompt_tokens": 276,
+        "completion_tokens": 12,
+        "client_total_ms": 5849.6124999946915
+      },
+      {
+        "turn": 3,
+        "text": "ARPU measures, or Average Revenue per User, are metrics",
+        "ttft_ms": 5426.943,
+        "client_ttft_ms": 5438.297300017439,
+        "tpot_ms": 30.633,
+        "prefix_cached_tokens": 0,
+        "prompt_tokens": 272,
+        "completion_tokens": 12,
+        "client_total_ms": 5778.178800013848
+      },
+      {
+        "turn": 4,
+        "text": "A JOIN key is a key in a database table that is",
+        "ttft_ms": 5422.026,
+        "client_ttft_ms": 5423.063699970953,
+        "tpot_ms": 31.753,
+        "prefix_cached_tokens": 0,
+        "prompt_tokens": 273,
+        "completion_tokens": 12,
+        "client_total_ms": 5775.429899978917
+      },
+      {
+        "turn": 5,
+        "text": "Prefix caching can lower TTFT by reducing the number of database",
+        "ttft_ms": 5503.256,
+        "client_ttft_ms": 5504.455899994355,
+        "tpot_ms": 30.902,
+        "prefix_cached_tokens": 0,
+        "prompt_tokens": 274,
+        "completion_tokens": 12,
+        "client_total_ms": 5847.701799997594
+      }
+    ],
+    "health_start": {
+      "status": "ok",
+      "model": "qwen2.5-0.5b-instruct",
+      "weights_mode": "native",
+      "impl": "avx2-int8",
+      "threads": 4,
+      "ctx": 1024,
+      "prefix_cache": false,
+      "requests": 0,
+      "prefix_tokens_saved": 0
+    },
+    "health_end": {
+      "status": "ok",
+      "model": "qwen2.5-0.5b-instruct",
+      "weights_mode": "native",
+      "impl": "avx2-int8",
+      "threads": 4,
+      "ctx": 1024,
+      "prefix_cache": false,
+      "requests": 7,
+      "prefix_tokens_saved": 0
+    }
+  },
+  "prefix_cache_on": {
+    "prefix_cache": true,
+    "stream_nonstream_parity": true,
+    "avg_warm_ttft_ms": 267.39,
+    "avg_prefix_cached_tokens": 262.8,
+    "prompt_tokens": 272,
+    "turns": [
+      {
+        "turn": 1,
+        "text": "KvCache is a data warehouse SQL tool that stores data",
+        "ttft_ms": 31.013,
+        "client_ttft_ms": 41.890099993906915,
+        "tpot_ms": 30.946,
+        "prefix_cached_tokens": 271,
+        "prompt_tokens": 272,
+        "completion_tokens": 12,
+        "client_total_ms": 385.29689999995753
+      },
+      {
+        "turn": 2,
+        "text": "Q4_0 quantization saves by reducing the number of",
+        "ttft_ms": 311.057,
+        "client_ttft_ms": 312.28430004557595,
+        "tpot_ms": 31.554,
+        "prefix_cached_tokens": 263,
+        "prompt_tokens": 276,
+        "completion_tokens": 12,
+        "client_total_ms": 662.5804000068456
+      },
+      {
+        "turn": 3,
+        "text": "ARPU measures, or Average Revenue per User, are metrics",
+        "ttft_ms": 224.328,
+        "client_ttft_ms": 225.5320000112988,
+        "tpot_ms": 31.824,
+        "prefix_cached_tokens": 263,
+        "prompt_tokens": 272,
+        "completion_tokens": 12,
+        "client_total_ms": 578.6866000271402
+      },
+      {
+        "turn": 4,
+        "text": "A JOIN key is a key in a database table that is",
+        "ttft_ms": 246.296,
+        "client_ttft_ms": 247.41589999757707,
+        "tpot_ms": 30.944,
+        "prefix_cached_tokens": 263,
+        "prompt_tokens": 273,
+        "completion_tokens": 12,
+        "client_total_ms": 591.4180999970995
+      },
+      {
+        "turn": 5,
+        "text": "Prefix caching can lower TTFT by reducing the number of database",
+        "ttft_ms": 287.867,
+        "client_ttft_ms": 288.99239999009296,
+        "tpot_ms": 31.393,
+        "prefix_cached_tokens": 262,
+        "prompt_tokens": 274,
+        "completion_tokens": 12,
+        "client_total_ms": 637.3458000016399
+      }
+    ],
+    "health_start": {
+      "status": "ok",
+      "model": "qwen2.5-0.5b-instruct",
+      "weights_mode": "native",
+      "impl": "avx2-int8",
+      "threads": 4,
+      "ctx": 1024,
+      "prefix_cache": true,
+      "requests": 0,
+      "prefix_tokens_saved": 0
+    },
+    "health_end": {
+      "status": "ok",
+      "model": "qwen2.5-0.5b-instruct",
+      "weights_mode": "native",
+      "impl": "avx2-int8",
+      "threads": 4,
+      "ctx": 1024,
+      "prefix_cache": true,
+      "requests": 7,
+      "prefix_tokens_saved": 1593
+    }
+  },
+  "warm_ttft_speedup": 20.43,
+  "warm_ttft_reduction_pct": 95.1
+}

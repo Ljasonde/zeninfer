@@ -167,7 +167,7 @@ int64_t dtype_block_bytes(DType t) {
     return 0;
 }
 
-static inline float f16_to_f32(uint16_t h) {
+float f16_to_f32(uint16_t h) {
     // Ported from the branchless half->float trick; exact for normals, subnormals,
     // inf and NaN.
     uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;

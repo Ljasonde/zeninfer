@@ -22,6 +22,7 @@ LDLIBS   := -lm
 
 ifeq ($(OS),Windows_NT)
   EXE := .exe
+  LDLIBS += -lws2_32 -lpsapi
 else
   EXE :=
 endif
@@ -34,7 +35,7 @@ SRCS := $(wildcard $(SRC_DIR)/*.cpp)
 OBJS := $(patsubst $(SRC_DIR)/%.cpp,$(BUILD)/%.o,$(SRCS))
 DEPS := $(OBJS:.o=.d)
 
-.PHONY: all clean test help bench check check-forward check-hf check-kv check-generate
+.PHONY: all clean test help bench bench-quant bench-server check check-quant check-ppl check-forward check-hf check-kv check-generate
 
 PYTHON ?= python
 MODEL  ?= models/qwen2.5-0.5b-instruct-q8_0.gguf
@@ -63,6 +64,20 @@ test: $(BIN)
 bench: $(BIN)
 	$(PYTHON) tools/ablation.py --exe ./$(BIN) --model $(MODEL) \
 		--text-file $(PROMPT) --max-new 16
+
+check-quant: $(BIN)
+	./$(BIN) selftest-kernels models/qwen2.5-0.5b-instruct-q8_0.gguf
+	./$(BIN) selftest-kernels models/qwen2.5-0.5b-instruct-q4_0.gguf
+
+check-ppl: $(BIN)
+	./$(BIN) perplexity models/qwen2.5-0.5b-instruct-q8_0.gguf --text-file examples/ppl_corpus.txt --max-tokens 512 --threads 4
+	./$(BIN) perplexity models/qwen2.5-0.5b-instruct-q4_0.gguf --text-file examples/ppl_corpus.txt --max-tokens 512 --threads 4
+
+bench-quant: $(BIN)
+	$(PYTHON) tools/bench_quant.py --exe ./$(BIN)
+
+bench-server: $(BIN)
+	$(PYTHON) tools/bench_server.py --exe ./$(BIN) --model models/qwen2.5-0.5b-instruct-q4_0.gguf --threads 4
 
 # Forward-pass parity: every logit of three prompts against the NumPy reference.
 # Slow on purpose (the reference is float64 NumPy), so it is not part of `make check`.

@@ -1,0 +1,18 @@
+Modern large language model inference splits naturally into two regimes with opposite hardware bottlenecks. During prefill, the engine processes all prompt tokens simultaneously, turning linear projections into matrix-matrix multiplications (GEMM) whose arithmetic intensity scales with sequence length and saturates compute units. During autoregressive decode at batch size one, however, each new token requires streaming every weight matrix across memory channels once for a single matrix-vector product (GEMV). Because each parameter participates in only two floating-point operations per byte loaded, decode throughput is bounded strictly by DRAM bandwidth rather than peak FLOPS.
+
+在端侧 CPU 推理场景中，这一访存瓶颈表现得尤为明显。假设一个 0.5B 参数的 Transformer 模型以 FP32 展开驻留内存，每次单 token 解码大约需要读取 2.35 GiB 权重；在双通道 DDR5-5600（实测可用带宽约 50 至 60 GB/s）的笔记本平台上，哪怕只有 4 个物理核心参与并行计算，内存总线也会迅速打满，继续把线程数加到 8 或 16 反而会引入线程同步与缓存一致性抖动。因此，突破单请求 decode 延迟的根本杠杆不是堆线程，而是权重量化与融合算子：直接从 mmap 映射的 Q8_0（每 32 权重 34 字节）或 Q4_0（每 32 权重 18 字节）量化块读取数据，将访存字节数分别压缩至 FP32 的 26.6% 和 14.1%，并结合在线对称激活量化与 AVX2 整数 SIMD 乘加指令在寄存器内完成点积累加。
+
+Beyond weight quantization, real-world agentic workloads exhibit strong prompt prefix sharing. A coding assistant, data warehouse Text-to-SQL agent, or guardrail pipeline repeatedly sends the same multi-hundred-token system instruction and tool schema while varying only the latest user question. Without prefix KV cache reuse, the server redundantly recomputes keys and values for identical leading tokens on every turn, inflating time-to-first-token (TTFT). By tracking the cached token sequence and computing the longest common prefix (LCP) against each incoming request, an inference server can truncate the KV cache cleanly to the divergence point and prefill only the suffix, cutting TTFT dramatically while preserving bit-exact decoding behavior.
+
+```cpp
+// Longest common prefix reuse invariant:
+// If cached_tokens[0..lcp-1] == prompt[0..lcp-1], causal attention guarantees
+// every K/V entry at positions < lcp is mathematically identical to a fresh run.
+size_t lcp = 0;
+while (lcp < std::min(prompt.size(), cached_tokens.size()) &&
+       prompt[lcp] == cached_tokens[lcp]) {
+    ++lcp;
+}
+```
+
+工程正确性同样决定推理引擎能否投入生产。仅凭生成结果“看起来通顺”远远不够：一个优秀的自研推理引擎应当在每一层建立独立真值对拍，包括 GGUF 元数据与张量偏移全量比对、BPE 分词器与参考实现的千例对齐、增量 KV Cache 与全量重算的逐位等价断言，以及在固定语料上量化不同压缩精度（FP16、Q8_0、Q4_0）带来的困惑度（Perplexity）退化代价，用可复现的实测数据取代主观猜测。

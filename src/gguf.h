@@ -33,6 +33,8 @@ const char* dtype_name(DType t);
 int64_t dtype_block_elems(DType t);
 // bytes per block
 int64_t dtype_block_bytes(DType t);
+// IEEE-754 half-precision (uint16) to float32 conversion.
+float f16_to_f32(uint16_t h);
 // dequantize `n` elements starting at `src` into `dst` (f32). n must be a multiple
 // of the block size; it is rounded up internally and the tail is clipped.
 void dequantize(DType t, const uint8_t* src, float* dst, int64_t n);

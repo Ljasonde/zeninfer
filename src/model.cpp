@@ -11,6 +11,8 @@ namespace zen {
 
 namespace {
 
+WeightsMode g_weights_mode = WeightsMode::Native;
+
 [[noreturn]] void fail(const std::string& msg) { throw std::runtime_error(msg); }
 
 std::vector<float> dequant(const TensorInfo& t) {
@@ -28,6 +30,14 @@ std::vector<float> dequant(const TensorInfo& t) {
 
 // ---------------------------------------------------------------- ops
 
+const char* weights_mode_name(WeightsMode mode) {
+    return mode == WeightsMode::Native ? "native" : "f32";
+}
+
+void set_weights_mode(WeightsMode mode) { g_weights_mode = mode; }
+
+WeightsMode weights_mode() { return g_weights_mode; }
+
 void rmsnorm(float* out, const float* x, const float* w, int64_t n, float eps) {
     double sum = 0.0;
     for (int64_t i = 0; i < n; ++i) sum += static_cast<double>(x[i]) * x[i];
@@ -38,6 +48,16 @@ void rmsnorm(float* out, const float* x, const float* w, int64_t n, float eps) {
 }
 
 void matvec(float* y, const float* x, const Mat& m) {
+    if (m.is_quantized()) {
+        if (m.dtype == DType::Q8_0) {
+            zen::matvec_q8_0(y, x, m.qdata, m.n_out, m.n_in);
+            return;
+        }
+        if (m.dtype == DType::Q4_0) {
+            zen::matvec_q4_0(y, x, m.qdata, m.n_out, m.n_in);
+            return;
+        }
+    }
     zen::matvec_f32(y, x, m.w.data(), m.n_out, m.n_in);
 }
 
@@ -66,18 +86,20 @@ void silu_inplace(float* x, int64_t n) {
 
 // ---------------------------------------------------------------- loading
 
-Model::Model(const GGUFFile& f) { load(f); }
+Model::Model(const GGUFFile& f, WeightsMode mode) : mode_(mode) { load(f); }
 
 Vec Model::read_vec(const GGUFFile& f, const std::string& name) {
     const TensorInfo& t = f.tensor(name);
     source_bytes_ += t.nbytes;
     Vec out;
     out.v = dequant(t);
-    resident_bytes_ += out.v.size() * sizeof(float);
+    const uint64_t bytes = out.v.size() * sizeof(float);
+    heap_weight_bytes_ += bytes;
+    effective_weight_bytes_ += bytes;
     return out;
 }
 
-Mat Model::read_mat(const GGUFFile& f, const std::string& name, int64_t n_in, int64_t n_out) {
+Mat Model::read_mat(const GGUFFile& f, const std::string& name, int64_t n_in, int64_t n_out, bool counts_for_decode) {
     const TensorInfo& t = f.tensor(name);
     if (static_cast<int64_t>(t.nelems()) != n_in * n_out) {
         fail("tensor " + name + " has " + std::to_string(t.nelems()) + " elements, expected " +
@@ -87,8 +109,22 @@ Mat Model::read_mat(const GGUFFile& f, const std::string& name, int64_t n_in, in
     Mat m;
     m.n_in = n_in;
     m.n_out = n_out;
-    m.w = dequant(t);
-    resident_bytes_ += m.w.size() * sizeof(float);
+    const bool native_quant = (mode_ == WeightsMode::Native) &&
+                              (t.type == DType::Q8_0 || t.type == DType::Q4_0) &&
+                              (n_in % 32 == 0);
+    if (native_quant) {
+        m.dtype = t.type;
+        m.row_bytes = (n_in / 32) * dtype_block_bytes(t.type);
+        m.qdata = t.data;
+        mmap_weight_bytes_ += t.nbytes;
+        if (counts_for_decode) effective_weight_bytes_ += t.nbytes;
+    } else {
+        m.dtype = DType::F32;
+        m.w = dequant(t);
+        const uint64_t bytes = m.w.size() * sizeof(float);
+        heap_weight_bytes_ += bytes;
+        if (counts_for_decode) effective_weight_bytes_ += bytes;
+    }
     return m;
 }
 
@@ -114,7 +150,7 @@ void Model::load(const GGUFFile& f) {
     const TensorInfo& emb = f.tensor("token_embd.weight");
     cfg_.n_vocab = static_cast<int>(emb.nelems() / cfg_.n_embd);
 
-    token_embd_ = read_mat(f, "token_embd.weight", cfg_.n_embd, cfg_.n_vocab);
+    token_embd_ = read_mat(f, "token_embd.weight", cfg_.n_embd, cfg_.n_vocab, false);
     output_norm_ = read_vec(f, "output_norm.weight");
     output_ = read_mat(f, "output.weight", cfg_.n_embd, cfg_.n_vocab);
 
@@ -189,8 +225,7 @@ std::vector<float> Model::forward_all(const std::vector<int32_t>& tokens) {
 
     std::vector<float> x(static_cast<size_t>(S * E));
     for (int64_t t = 0; t < S; ++t) {
-        const float* src = token_embd_.row(tokens[static_cast<size_t>(t)]);
-        std::memcpy(x.data() + t * E, src, static_cast<size_t>(E) * sizeof(float));
+        token_embd_.extract_row_f32(tokens[static_cast<size_t>(t)], x.data() + t * E);
     }
 
     std::vector<float> xn(static_cast<size_t>(E));
@@ -290,6 +325,7 @@ std::vector<float> Model::forward_all(const std::vector<int32_t>& tokens) {
 void Model::reserve_cache(int n_ctx) {
     if (n_ctx <= 0) fail("model: n_ctx must be positive");
     cache_.reset(cfg_.n_layer, n_ctx, cfg_.n_head_kv * cfg_.head_dim);
+    cached_tokens_.clear();
 }
 
 const std::vector<float>& Model::eval(const std::vector<int32_t>& tokens) {
@@ -309,8 +345,7 @@ const std::vector<float>& Model::eval(const std::vector<int32_t>& tokens) {
 
     std::vector<float> x(static_cast<size_t>(S * E));
     for (int64_t t = 0; t < S; ++t) {
-        const float* src = token_embd_.row(tokens[static_cast<size_t>(t)]);
-        std::memcpy(x.data() + t * E, src, static_cast<size_t>(E) * sizeof(float));
+        token_embd_.extract_row_f32(tokens[static_cast<size_t>(t)], x.data() + t * E);
     }
 
     std::vector<float> xn(static_cast<size_t>(E));
@@ -402,7 +437,36 @@ const std::vector<float>& Model::eval(const std::vector<int32_t>& tokens) {
     logits_.resize(static_cast<size_t>(V));
     matvec(logits_.data(), xn.data(), output_);
     cache_.len = P0 + S;
+    cached_tokens_.insert(cached_tokens_.end(), tokens.begin(), tokens.end());
     return logits_;
+}
+
+const std::vector<float>& Model::eval_with_prefix_cache(
+    const std::vector<int32_t>& prompt,
+    bool enable_prefix_cache,
+    int64_t* out_cached_tokens) {
+    if (prompt.empty()) fail("model: empty prompt");
+    if (!enable_prefix_cache) {
+        reset_cache();
+        if (out_cached_tokens) *out_cached_tokens = 0;
+        return eval(prompt);
+    }
+
+    size_t lcp = 0;
+    const size_t lim = std::min(prompt.size(), cached_tokens_.size());
+    while (lcp < lim && prompt[lcp] == cached_tokens_[lcp]) {
+        ++lcp;
+    }
+    // Always evaluate at least the last prompt token so logits_ is freshly populated.
+    if (lcp == prompt.size() && lcp > 0) {
+        --lcp;
+    }
+    cache_.len = static_cast<int64_t>(lcp);
+    cached_tokens_.resize(lcp);
+    if (out_cached_tokens) *out_cached_tokens = static_cast<int64_t>(lcp);
+
+    std::vector<int32_t> suffix(prompt.begin() + static_cast<ptrdiff_t>(lcp), prompt.end());
+    return eval(suffix);
 }
 
 }  // namespace zen

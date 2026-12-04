@@ -15,8 +15,17 @@
 #include "kernels.h"
 #include "model.h"
 #include "sample.h"
+#include "server.h"
 #include "tokenizer.h"
 #include "unicode.h"
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <psapi.h>
+#endif
 
 namespace {
 
@@ -36,10 +45,12 @@ void print_usage() {
         "  zeninfer generate   <model.gguf> [--text S | --text-file F | --ids 1,2,3]\n"
         "                                  [--max-new N] [--temp T] [--top-k K] [--top-p P]\n"
         "                                  [--repeat-penalty R] [--seed S] [--no-cache] [--json]\n"
+        "                                  [--weights native|f32] [--impl scalar|avx2|avx2-int8]\n"
         "                                  KV-cached incremental decode + sampling\n"
-        "  zeninfer --vocab <file.vocab>               use a vocab-dump instead of a model\n"
-        "  zeninfer run        <model.gguf> [opts]     generate text\n"
-        "  zeninfer bench      <model.gguf> [opts]     measure prefill/decode throughput\n");
+        "  zeninfer selftest-kernels [model.gguf]       verify Q8_0/Q4_0 SIMD kernels vs scalar\n"
+        "  zeninfer perplexity <model.gguf> --text-file F [--ctx 512] [--stride 256] [--max-tokens N] [--json]\n"
+        "  zeninfer serve      <model.gguf> [--host 127.0.0.1] [--port 8080] [--ctx 2048] [--prefix-cache on|off]\n"
+        "  zeninfer --vocab <file.vocab>               use a vocab-dump instead of a model\n");
 }
 
 std::string human_bytes(uint64_t n) {
@@ -650,16 +661,25 @@ int cmd_generate(const GenOpts& o) {
 
     if (o.json) {
         std::printf("{\"prompt_tokens\":%zu,\"prefill_ms\":%.3f,\"decode_tokens\":%zu,"
-                    "\"decode_ms\":%.3f,\"stop\":\"%s\",\"ids\":[",
-                    prompt.size(), prefill_ms, gen.size(), decode_ms, stop.c_str());
+                    "\"decode_ms\":%.3f,\"weights_mode\":\"%s\",\"impl\":\"%s\","
+                    "\"heap_weight_bytes\":%llu,\"mmap_weight_bytes\":%llu,\"effective_weight_bytes\":%llu,"
+                    "\"stop\":\"%s\",\"ids\":[",
+                    prompt.size(), prefill_ms, gen.size(), decode_ms,
+                    zen::weights_mode_name(model.mode()), zen::impl_name(zen::impl()),
+                    static_cast<unsigned long long>(model.heap_weight_bytes()),
+                    static_cast<unsigned long long>(model.mmap_weight_bytes()),
+                    static_cast<unsigned long long>(model.effective_weight_bytes()),
+                    stop.c_str());
         for (size_t i = 0; i < gen.size(); ++i) std::printf("%s%d", i ? "," : "", gen[i]);
         std::printf("],\"text\":\"%s\"}\n", json_escape(out).c_str());
         return 0;
     }
 
     std::printf("model            : %s\n", o.model.c_str());
-    std::printf("weights          : %.2f MiB on disk -> %.2f MiB f32 (load %.1f ms)\n",
-                model.source_bytes() / 1048576.0, model.resident_bytes() / 1048576.0, load_ms);
+    std::printf("weights          : %.2f MiB on disk -> %.2f MiB heap + %.2f MiB mmap (%s, %s, load %.1f ms)\n",
+                model.source_bytes() / 1048576.0, model.heap_weight_bytes() / 1048576.0,
+                model.mmap_weight_bytes() / 1048576.0, zen::weights_mode_name(model.mode()),
+                zen::impl_name(zen::impl()), load_ms);
     if (o.no_cache) {
         std::printf("kv cache         : disabled (full recompute per token)\n");
     } else {
@@ -684,20 +704,258 @@ int cmd_generate(const GenOpts& o) {
     return 0;
 }
 
+double process_peak_rss_mib() {
+#ifdef _WIN32
+    PROCESS_MEMORY_COUNTERS pmc{};
+    if (GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc)) {
+        return static_cast<double>(pmc.PeakWorkingSetSize) / 1048576.0;
+    }
+#endif
+    return 0.0;
+}
+
+uint16_t f32_to_f16_simple(float f) {
+    uint32_t x;
+    std::memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    const int32_t exp = static_cast<int32_t>((x >> 23) & 0xFFu) - 127 + 15;
+    const uint32_t mant = (x >> 13) & 0x3FFu;
+    if (exp <= 0) return static_cast<uint16_t>(sign);
+    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | mant);
+}
+
+zen::Impl parse_impl(const std::string& v) {
+    if (v == "scalar") return zen::Impl::Scalar;
+    if (v == "avx2") return zen::Impl::Avx2;
+    if (v == "avx2-int8") return zen::Impl::Avx2Int8;
+    throw std::runtime_error("unknown --impl value: " + v + " (expected scalar|avx2|avx2-int8)");
+}
+
+zen::WeightsMode parse_weights_mode(const std::string& v) {
+    if (v == "native") return zen::WeightsMode::Native;
+    if (v == "f32") return zen::WeightsMode::F32;
+    throw std::runtime_error("unknown --weights value: " + v + " (expected native|f32)");
+}
+
+int cmd_selftest_kernels(const std::string& model_path) {
+    auto lcg = [](uint64_t& st) -> float {
+        st = st * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<float>(static_cast<int32_t>(st >> 33)) / static_cast<float>(1 << 30);
+    };
+
+    const int64_t dims[] = {32, 896, 4864};
+    uint64_t seed = 42;
+    for (int64_t n : dims) {
+        const int64_t nb = n / 32;
+        std::vector<float> x(static_cast<size_t>(n));
+        for (int64_t i = 0; i < n; ++i) x[static_cast<size_t>(i)] = lcg(seed);
+        std::vector<zen::BlockQ8_0> x_q8(static_cast<size_t>(nb));
+        zen::quantize_row_q8_0(x.data(), x_q8.data(), n);
+
+        // --- Q8_0 synthetic test including -128/+127 edge values
+        std::vector<uint8_t> q8_row(static_cast<size_t>(nb * 34), 0);
+        for (int64_t b = 0; b < nb; ++b) {
+            uint8_t* blk = q8_row.data() + b * 34;
+            const uint16_t d16 = f32_to_f16_simple(0.03125f * static_cast<float>((b % 5) + 1));
+            std::memcpy(blk, &d16, 2);
+            int8_t* qs = reinterpret_cast<int8_t*>(blk + 2);
+            for (int i = 0; i < 32; ++i) {
+                if (b == 0 && i == 0) qs[i] = -128;
+                else if (b == 0 && i == 1) qs[i] = 127;
+                else if (b == 0 && i == 2) qs[i] = 0;
+                else qs[i] = static_cast<int8_t>(static_cast<int>(lcg(seed) * 127.0f));
+            }
+        }
+        std::vector<float> w_f32(static_cast<size_t>(n));
+        zen::dequantize(zen::DType::Q8_0, q8_row.data(), w_f32.data(), n);
+        const float ref_f32 = zen::dot_f32_scalar(w_f32.data(), x.data(), n);
+        const float ref_q8 = zen::dot_q8_0_f32_scalar(q8_row.data(), x.data(), n);
+        const float avx_f32 = zen::dot_q8_0_f32_avx2(q8_row.data(), x.data(), n);
+        const float avx_i8 = zen::dot_q8_0_q8_0_avx2(q8_row.data(), x_q8.data(), n);
+
+        const float err_scalar = std::fabs(ref_q8 - ref_f32);
+        const float err_avx = std::fabs(avx_f32 - ref_q8);
+        const float rel_i8 = std::fabs(avx_i8 - ref_q8) / std::max(1.0f, std::fabs(ref_q8));
+        if (err_scalar > 1e-4f || err_avx > 5e-4f || rel_i8 > 2e-2f) {
+            std::fprintf(stderr, "FAIL Q8_0 n=%lld: ref=%.6f scalar=%.6f avx2=%.6f int8=%.6f\n",
+                         static_cast<long long>(n), ref_f32, ref_q8, avx_f32, avx_i8);
+            return 1;
+        }
+
+        // --- Q4_0 synthetic test covering all nibbles 0..15 (-8..+7)
+        std::vector<uint8_t> q4_row(static_cast<size_t>(nb * 18), 0);
+        for (int64_t b = 0; b < nb; ++b) {
+            uint8_t* blk = q4_row.data() + b * 18;
+            const uint16_t d16 = f32_to_f16_simple(0.0625f * static_cast<float>((b % 4) + 1));
+            std::memcpy(blk, &d16, 2);
+            for (int i = 0; i < 16; ++i) {
+                const uint8_t lo = static_cast<uint8_t>((b * 7 + i) & 0x0F);
+                const uint8_t hi = static_cast<uint8_t>((b * 5 + i + 3) & 0x0F);
+                blk[2 + i] = static_cast<uint8_t>(lo | (hi << 4));
+            }
+        }
+        zen::dequantize(zen::DType::Q4_0, q4_row.data(), w_f32.data(), n);
+        const float q4_ref_f32 = zen::dot_f32_scalar(w_f32.data(), x.data(), n);
+        const float q4_ref = zen::dot_q4_0_f32_scalar(q4_row.data(), x.data(), n);
+        const float q4_avx = zen::dot_q4_0_f32_avx2(q4_row.data(), x.data(), n);
+        const float q4_i8 = zen::dot_q4_0_q8_0_avx2(q4_row.data(), x_q8.data(), n);
+
+        if (std::fabs(q4_ref - q4_ref_f32) > 1e-4f || std::fabs(q4_avx - q4_ref) > 5e-4f ||
+            std::fabs(q4_i8 - q4_ref) / std::max(1.0f, std::fabs(q4_ref)) > 2e-2f) {
+            std::fprintf(stderr, "FAIL Q4_0 n=%lld: ref=%.6f scalar=%.6f avx2=%.6f int8=%.6f\n",
+                         static_cast<long long>(n), q4_ref_f32, q4_ref, q4_avx, q4_i8);
+            return 1;
+        }
+    }
+
+    // Optional real-model 32-row cosine & max-diff verification
+    if (!model_path.empty()) {
+        zen::GGUFFile g(model_path);
+        const auto& t = g.tensor("blk.0.ffn_gate.weight");
+        if (t.type == zen::DType::Q8_0 || t.type == zen::DType::Q4_0) {
+            const int64_t n_in = static_cast<int64_t>(t.dims[0]);
+            const int64_t n_rows = std::min<int64_t>(32, static_cast<int64_t>(t.dims[1]));
+            std::vector<float> x(static_cast<size_t>(n_in));
+            for (int64_t i = 0; i < n_in; ++i) x[static_cast<size_t>(i)] = lcg(seed);
+            std::vector<float> y_scalar(static_cast<size_t>(n_rows));
+            std::vector<float> y_avx(static_cast<size_t>(n_rows));
+            std::vector<float> y_i8(static_cast<size_t>(n_rows));
+
+            const zen::Impl prev = zen::impl();
+            auto run_m = [&](zen::Impl im, float* dst) {
+                zen::set_impl(im);
+                if (t.type == zen::DType::Q8_0) zen::matvec_q8_0(dst, x.data(), t.data, n_rows, n_in);
+                else zen::matvec_q4_0(dst, x.data(), t.data, n_rows, n_in);
+            };
+            run_m(zen::Impl::Scalar, y_scalar.data());
+            run_m(zen::Impl::Avx2, y_avx.data());
+            run_m(zen::Impl::Avx2Int8, y_i8.data());
+            zen::set_impl(prev);
+
+            double max_avx = 0.0, dot = 0.0, na = 0.0, nb2 = 0.0;
+            for (int64_t i = 0; i < n_rows; ++i) {
+                max_avx = std::max(max_avx, static_cast<double>(std::fabs(y_avx[i] - y_scalar[i])));
+                dot += static_cast<double>(y_scalar[i]) * y_i8[i];
+                na += static_cast<double>(y_scalar[i]) * y_scalar[i];
+                nb2 += static_cast<double>(y_i8[i]) * y_i8[i];
+            }
+            const double cos_sim = dot / (std::sqrt(na) * std::sqrt(nb2) + 1e-12);
+            std::printf("model %s (%s, %lldx%lld): avx2 max|d|=%.2e, avx2-int8 cos=%.6f\n",
+                        model_path.c_str(), zen::dtype_name(t.type),
+                        static_cast<long long>(n_rows), static_cast<long long>(n_in), max_avx, cos_sim);
+            if (max_avx > 5e-4 || cos_sim < 0.999) {
+                std::fprintf(stderr, "FAIL real-model kernel check\n");
+                return 1;
+            }
+        }
+    }
+    std::printf("OK: all Q8_0 / Q4_0 kernel selftests passed (avx2=%s)\n", zen::cpu_has_avx2() ? "yes" : "no");
+    return 0;
+}
+
+int cmd_perplexity(const std::string& model_path, const std::string& text_file,
+                   int ctx, int stride, int max_tokens, bool json_out) {
+    zen::GGUFFile g(model_path);
+    zen::Tokenizer tok;
+    tok.load_from_gguf(g);
+    const std::string text = read_file(text_file);
+    std::vector<int32_t> ids = tok.encode(text, true);
+    if (max_tokens > 0 && static_cast<int>(ids.size()) > max_tokens) {
+        ids.resize(static_cast<size_t>(max_tokens));
+    }
+    if (ids.size() < 2) throw std::runtime_error("perplexity: corpus needs at least 2 tokens");
+
+    zen::Model model(g);
+    const int use_ctx = std::min(ctx, model.cfg().n_ctx);
+    const int use_stride = std::max(1, std::min(stride, use_ctx - 1));
+    model.reserve_cache(use_ctx);
+
+    const auto t0 = std::chrono::steady_clock::now();
+    double total_nll = 0.0;
+    int64_t evaluated = 0;
+    const size_t n_vocab = static_cast<size_t>(model.cfg().n_vocab);
+
+    size_t win_start = 0;
+    size_t prev_end = 0;
+    while (prev_end + 1 < ids.size()) {
+        const size_t win_end = std::min(ids.size(), win_start + static_cast<size_t>(use_ctx));
+        const size_t score_from = (prev_end == 0) ? 0 : (prev_end - 1);
+        model.reset_cache();
+
+        // Prefill prefix up to score_from (no need for per-token logits before score_from).
+        if (score_from > win_start) {
+            std::vector<int32_t> prefix(ids.begin() + static_cast<ptrdiff_t>(win_start),
+                                        ids.begin() + static_cast<ptrdiff_t>(score_from));
+            (void)model.eval(prefix);
+        }
+
+        // Step token-by-token from score_from to win_end - 2, accumulating exact NLL of next token.
+        for (size_t pos = score_from; pos + 1 < win_end; ++pos) {
+            const std::vector<float>& lg = model.eval({ids[pos]});
+            const int32_t target = ids[pos + 1];
+            double max_l = lg[0];
+            for (size_t v = 1; v < n_vocab; ++v) {
+                if (lg[v] > max_l) max_l = lg[v];
+            }
+            double sum_exp = 0.0;
+            for (size_t v = 0; v < n_vocab; ++v) {
+                sum_exp += std::exp(static_cast<double>(lg[v]) - max_l);
+            }
+            const double log_p = (static_cast<double>(lg[static_cast<size_t>(target)]) - max_l) - std::log(sum_exp);
+            total_nll -= log_p;
+            ++evaluated;
+        }
+        prev_end = win_end;
+        if (win_end >= ids.size()) break;
+        win_start += static_cast<size_t>(use_stride);
+    }
+
+    const double elapsed_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    const double mean_nll = total_nll / static_cast<double>(evaluated);
+    const double ppl = std::exp(mean_nll);
+    const double tok_s = elapsed_s > 0.0 ? static_cast<double>(evaluated) / elapsed_s : 0.0;
+    const double rss_mib = process_peak_rss_mib();
+
+    if (json_out) {
+        std::printf("{\"model\":\"%s\",\"weights_mode\":\"%s\",\"impl\":\"%s\",\"threads\":%d,"
+                    "\"tokens_evaluated\":%lld,\"mean_nll\":%.6f,\"perplexity\":%.6f,"
+                    "\"elapsed_s\":%.3f,\"tok_per_s\":%.2f,\"peak_rss_mib\":%.2f,"
+                    "\"heap_weight_mib\":%.2f,\"mmap_weight_mib\":%.2f}\n",
+                    json_escape(model_path).c_str(), zen::weights_mode_name(model.mode()),
+                    zen::impl_name(zen::impl()), zen::threads(),
+                    static_cast<long long>(evaluated), mean_nll, ppl, elapsed_s, tok_s, rss_mib,
+                    model.heap_weight_bytes() / 1048576.0, model.mmap_weight_bytes() / 1048576.0);
+        return 0;
+    }
+
+    std::printf("model            : %s (%s, %s, %d threads)\n", model_path.c_str(),
+                zen::weights_mode_name(model.mode()), zen::impl_name(zen::impl()), zen::threads());
+    std::printf("tokens evaluated : %lld\n", static_cast<long long>(evaluated));
+    std::printf("mean NLL         : %.6f\n", mean_nll);
+    std::printf("perplexity       : %.4f\n", ppl);
+    std::printf("throughput       : %.2f tok/s (%.2f s)\n", tok_s, elapsed_s);
+    std::printf("memory           : heap %.2f MiB + mmap %.2f MiB (peak RSS %.2f MiB)\n",
+                model.heap_weight_bytes() / 1048576.0, model.mmap_weight_bytes() / 1048576.0, rss_mib);
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc < 2) { print_usage(); return 2; }
     const std::string cmd = argv[1];
 
-    // Defaults for the compute path; every command can override with --threads/--impl.
+    // Defaults for the compute path; every command can override with --threads/--impl/--weights.
     {
         const char* t = std::getenv("ZEN_THREADS");
         zen::set_threads(t ? std::atoi(t) : 1);
         const char* im = std::getenv("ZEN_IMPL");
-        zen::set_impl(zen::cpu_has_avx2() ? zen::Impl::Avx2 : zen::Impl::Scalar);
-        if (im && std::strcmp(im, "scalar") == 0) zen::set_impl(zen::Impl::Scalar);
-        if (im && std::strcmp(im, "avx2") == 0) zen::set_impl(zen::Impl::Avx2);
+        zen::set_impl(zen::cpu_has_avx2() ? zen::Impl::Avx2Int8 : zen::Impl::Scalar);
+        if (im) zen::set_impl(parse_impl(im));
+        const char* wm = std::getenv("ZEN_WEIGHTS");
+        zen::set_weights_mode(zen::WeightsMode::Native);
+        if (wm) zen::set_weights_mode(parse_weights_mode(wm));
     }
     try {
         if (cmd == "inspect") {
@@ -764,10 +1022,8 @@ int main(int argc, char** argv) {
                 else if (a == "--all") all = true;
                 else if (a == "--cache") use_cache = true;
                 else if (a == "--threads") zen::set_threads(std::atoi(value().c_str()));
-                else if (a == "--impl") {
-                    const std::string v = value();
-                    zen::set_impl(v == "scalar" ? zen::Impl::Scalar : zen::Impl::Avx2);
-                }
+                else if (a == "--impl") zen::set_impl(parse_impl(value()));
+                else if (a == "--weights") zen::set_weights_mode(parse_weights_mode(value()));
                 else if (a.rfind("--", 0) == 0) throw std::runtime_error("unknown flag " + a);
                 else model_path = a;
             }
@@ -797,16 +1053,70 @@ int main(int argc, char** argv) {
                 else if (a == "--no-cache") o.no_cache = true;
                 else if (a == "--json") o.json = true;
                 else if (a == "--threads") zen::set_threads(std::atoi(value().c_str()));
-                else if (a == "--impl") {
-                    const std::string v = value();
-                    zen::set_impl(v == "scalar" ? zen::Impl::Scalar : zen::Impl::Avx2);
-                }
+                else if (a == "--impl") zen::set_impl(parse_impl(value()));
+                else if (a == "--weights") zen::set_weights_mode(parse_weights_mode(value()));
                 else if (a.rfind("--", 0) == 0) throw std::runtime_error("unknown flag " + a);
                 else o.model = a;
             }
             if (o.model.empty()) throw std::runtime_error("missing model path");
             if (o.max_new < 0) throw std::runtime_error("--max-new must be >= 0");
             return cmd_generate(o);
+        }
+        if (cmd == "selftest-kernels") {
+            std::string model_path;
+            for (int i = 2; i < argc; ++i) {
+                const std::string a = argv[i];
+                if (a == "--threads" && i + 1 < argc) zen::set_threads(std::atoi(argv[++i]));
+                else model_path = a;
+            }
+            return cmd_selftest_kernels(model_path);
+        }
+        if (cmd == "perplexity") {
+            std::string model_path, text_file;
+            int ctx = 512, stride = 256, max_tokens = 1024;
+            bool json_out = false;
+            for (int i = 2; i < argc; ++i) {
+                const std::string a = argv[i];
+                auto value = [&]() -> std::string {
+                    if (i + 1 >= argc) throw std::runtime_error("missing value for " + a);
+                    return argv[++i];
+                };
+                if (a == "--text-file") text_file = value();
+                else if (a == "--ctx") ctx = std::atoi(value().c_str());
+                else if (a == "--stride") stride = std::atoi(value().c_str());
+                else if (a == "--max-tokens") max_tokens = std::atoi(value().c_str());
+                else if (a == "--threads") zen::set_threads(std::atoi(value().c_str()));
+                else if (a == "--impl") zen::set_impl(parse_impl(value()));
+                else if (a == "--weights") zen::set_weights_mode(parse_weights_mode(value()));
+                else if (a == "--json") json_out = true;
+                else if (a.rfind("--", 0) == 0) throw std::runtime_error("unknown flag " + a);
+                else model_path = a;
+            }
+            if (model_path.empty() || text_file.empty()) {
+                throw std::runtime_error("perplexity requires <model.gguf> and --text-file <file>");
+            }
+            return cmd_perplexity(model_path, text_file, ctx, stride, max_tokens, json_out);
+        }
+        if (cmd == "serve") {
+            zen::ServerConfig scfg;
+            for (int i = 2; i < argc; ++i) {
+                const std::string a = argv[i];
+                auto value = [&]() -> std::string {
+                    if (i + 1 >= argc) throw std::runtime_error("missing value for " + a);
+                    return argv[++i];
+                };
+                if (a == "--host") scfg.host = value();
+                else if (a == "--port") scfg.port = std::atoi(value().c_str());
+                else if (a == "--ctx") scfg.ctx = std::atoi(value().c_str());
+                else if (a == "--prefix-cache") scfg.prefix_cache = (value() != "off");
+                else if (a == "--threads") zen::set_threads(std::atoi(value().c_str()));
+                else if (a == "--impl") zen::set_impl(parse_impl(value()));
+                else if (a == "--weights") zen::set_weights_mode(parse_weights_mode(value()));
+                else if (a.rfind("--", 0) == 0) throw std::runtime_error("unknown flag " + a);
+                else scfg.model_path = a;
+            }
+            if (scfg.model_path.empty()) throw std::runtime_error("serve requires <model.gguf>");
+            return zen::run_http_server(scfg);
         }
         if (cmd == "-h" || cmd == "--help" || cmd == "help") { print_usage(); return 0; }
         std::fprintf(stderr, "unknown command '%s'\n", cmd.c_str());
